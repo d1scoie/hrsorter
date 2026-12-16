@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
-from .. import keep, mhr_missing, mhr_queue, people, removal
+from .. import keep, mhr_missing, mhr_queue, people, removal, review
 from ..config import Config, ConfigError, load_config
 from ..db import Repository
 from ..mhr_models import clean_file_title
@@ -265,6 +265,19 @@ details.more>summary{padding:14px 18px;font-size:15px}details.more>.in{padding:4
 details.more h2{margin-top:22px}
 @media (max-width:640px){.wstep{grid-template-columns:minmax(0,1fr)}.wnum{margin:0}.opt .btn{width:100%}}
 .clamp2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.fixlist{display:flex;flex-direction:column;gap:14px}
+.fixgroup{margin:30px 0 12px;scroll-margin-top:16px}.fixgroup h2{display:flex;align-items:center;gap:10px;margin:0 0 2px;color:var(--text);font-size:19px}
+.fixgroup h2 .ic{color:var(--warn)}.fixgroup p{margin:0;color:var(--text-2)}
+.fixcard{display:grid;grid-template-columns:auto minmax(0,1fr);gap:20px;padding:18px 20px}
+.thumbs{display:flex;gap:10px;align-items:flex-start}.thumb{width:132px;font-size:12.5px;line-height:1.35;color:var(--text-2)}
+.thumb .pgfig{height:176px;margin-bottom:6px}.thumb:hover .pgfig{border-color:var(--accent)}.thumb .pgfig img{min-height:176px;object-fit:cover;object-position:top}
+.fixcard .who{font-size:16px;font-weight:620;line-height:1.35}.fixcard .m{color:var(--text-2);font-size:13px}
+.fixcard .why{margin:10px 0 14px;padding:10px 14px;border-radius:10px;background:var(--warn-soft);border-left:4px solid var(--warn);font-weight:560}
+.fixform{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:flex-end;margin:0}.fixform label.f{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-2);min-width:0}
+.fixform select{max-width:100%}.fixform .say{flex:1 1 100%;color:var(--text-2);font-size:14px}.fixform .say b{display:block;color:var(--text);font-size:15px;font-weight:620}
+.fixform .confirm{align-items:center;min-height:40px;font-weight:560;font-size:14px}.fixform .confirm input{margin:0}
+details.fix{margin-top:14px;padding-top:12px}details.fix>summary{font-size:14px}details.fix .ways{display:flex;flex-direction:column;gap:18px;padding-top:14px}
+@media (max-width:640px){.fixcard{grid-template-columns:minmax(0,1fr)}.thumb .pgfig{height:130px}.thumb .pgfig img{min-height:130px}.fixform label.f,.fixform select,.fixform .btn{width:100%}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """
 
@@ -272,8 +285,10 @@ JS = """
 (function(){var k='hrs-theme';try{var t=localStorage.getItem(k);if(t)document.documentElement.dataset.theme=t;}catch(e){}
 window.toggleTheme=function(){var d=document.documentElement,c=d.dataset.theme,
 dark=c?c==='dark':matchMedia('(prefers-color-scheme: dark)').matches,n=dark?'light':'dark';d.dataset.theme=n;try{localStorage.setItem(k,n);}catch(e){}};
+var typed=false;document.addEventListener('input',function(){typed=true;});
+function busy(){return typed||!!document.querySelector('details.fix[open]');}
 var w=document.body.dataset.watch;if(w){var last=null;setInterval(function(){fetch('/api/status').then(function(r){return r.json()}).then(function(s){
-var j=JSON.stringify(s);if(last!==null&&j!==last)location.reload();last=j;}).catch(function(){});},5000);}
+var j=JSON.stringify(s);if(last!==null&&j!==last){if(busy())return;location.reload();}last=j;}).catch(function(){});},5000);}
 function openHash(){var t=location.hash&&document.getElementById(location.hash.slice(1));if(!t)return;
 for(var p=t.parentElement;p;p=p.parentElement){if(p.tagName==='DETAILS')p.open=true;}t.scrollIntoView();}
 window.addEventListener('hashchange',openHash);openHash();})();
@@ -401,7 +416,8 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 "paused": r.is_paused(), "worker_alive": alive,
                 "jobs": r.job_counts(),
                 "documents": {x["status"]: x["n"] for x in
-                              r.q("SELECT status, COUNT(*) n FROM documents WHERE active=1 GROUP BY status")},
+                              r.q("SELECT status, COUNT(*) n FROM documents WHERE active=1 GROUP BY status")}
+                | {"needs_review": r.review_count()},
                 "inbox_waiting": r.one("SELECT COUNT(*) n FROM inbox_files WHERE state='pending'")["n"],
                 "inbox_errors": r.one("SELECT COUNT(*) n FROM inbox_files WHERE state='error'")["n"],
                 "current": ({"file": Path(cur["first_path"]).name, "stage": cur["stage"], "done": cur["progress_done"],
@@ -551,19 +567,73 @@ def create_app(config_path: str | None = None) -> FastAPI:
 
     # --- გადასამოწმებელი ------------------------------------------------------------
     @app.get("/review", response_class=HTMLResponse)
-    def review():
+    def review_page(msg: str = "", err: str = "", undo: str = ""):
         c = cfg()
         r = repo()
         try:
-            rows = r.q("SELECT d.*, s.first_path FROM documents d JOIN sources s ON s.id=d.source_id"
-                       " WHERE d.active=1 AND d.status='needs_review' ORDER BY d.created_at DESC LIMIT 300")
+            groups: dict[str, list[str]] = {}
+            rows = review.items(r)
+            for x in rows:
+                p = review.diagnose(r, c, x, has_file=keep.document_file(c, x) is not None)
+                groups.setdefault(p.kind, []).append(_fix_card(c, x, p))
+            gone = r.get_document(undo) if undo else None
         finally:
             r.close()
-        cards = "".join(_review_card(c, x) for x in rows)
-        body = (f'<h1>გადასამოწმებელი</h1><p class="sub">ამ დოკუმენტებში პროგრამა ვერ დარწმუნდა. თითოეულზე წერია, რატომ და რა უნდა გააკეთო.</p>'
-                + (f'<div style="display:flex;flex-direction:column;gap:10px">{cards}</div>' if cards else
-                   '<div class="card">' + empty("check", "ok", "გადასამოწმებელი არაფერია", "ყველა დოკუმენტი სანდოდ დამუშავდა.") + "</div>"))
+        back = (f'<div style="margin:-8px 0 16px">{_restore_form(undo, "/review")}</div>'
+                if gone is not None and gone["status"] == "deleted" else "")
+        kinds = [k for k in review.KINDS if k in groups]
+        jump = ('<div class="toolbar"><nav class="seg" aria-label="პრობლემები">' + "".join(
+            f'<a href="#p-{k}">{e(FIX_GROUPS[k][2])} · {len(groups[k])}</a>' for k in kinds) + "</nav></div>") if len(kinds) > 1 else ""
+        body = "".join(
+            f'<section id="p-{k}"><div class="fixgroup"><h2>{icon("clock" if k == "working" else "alert", 20)}{e(FIX_GROUPS[k][0])}'
+            f'{chip(str(len(groups[k])), "mute" if k == "working" else "warn")}</h2><p>{e(FIX_GROUPS[k][1])}</p></div>'
+            f'<div class="fixlist">{"".join(groups[k])}</div></section>' for k in kinds)
+        head = (f'<h1>გადასამოწმებელი</h1><p class="sub">{len(rows)} დოკუმენტი შენს გადაწყვეტილებას ელოდება. '
+                'თითოეულზე წერია, რა უშლის ხელს და როგორ გამოასწორო.</p>' if rows else "<h1>გადასამოწმებელი</h1>")
+        body = head + _flash(msg, err) + back + jump + (body or '<div class="card">' + empty(
+            "check", "ok", "გადასამოწმებელი არაფერია", "ყველა დოკუმენტი სანდოდ დამუშავდა.") + "</div>")
         return page("გადასამოწმებელი", body, "/review", side_info(status_data()), watch=True)
+
+    @app.post("/doc/{doc_id}/redo/{how}")
+    async def doc_redo(doc_id: str, how: str, request: Request):
+        """„დაყავი ცალ-ცალკე“ და „თავიდან წაკითხვა“ გადასამოწმებლიდან."""
+        if how not in ("split", "reread"):
+            raise HTTPException(404)
+        back = _safe_back((await form(request)).get("back"), "/review")
+        r = repo()
+        try:
+            why = getattr(review, how)(r, cfg(), r.get_document(doc_id))
+            r.log_event("review", f"{how} {doc_id} -> {why or 'queued'}", job_id=None)
+        finally:
+            r.close()
+        q = {"err": REDO_ERR_KA[why]} if why else {"msg": REDO_OK_KA[how]}
+        return RedirectResponse(back + "?" + urlencode(q), status_code=303)
+
+    @app.post("/doc/{doc_id}/upload-check", response_class=HTMLResponse)
+    async def doc_upload_check(doc_id: str, request: Request):
+        """ატვირთვამდე ბოლო კითხვა: ვის ბარათზე და რა ტიპით. აქ არაფერი იტვირთება და არაფერი იცვლება."""
+        from ..textnorm import digits_only
+        f = await form(request)
+        c = cfg()
+        r = repo()
+        try:
+            x = r.one("SELECT d.*, s.first_path FROM documents d JOIN sources s ON s.id=d.source_id WHERE d.id=?", (doc_id,))
+        finally:
+            r.close()
+        if x is None:
+            raise HTTPException(404)
+        pn = digits_only(f.get("pn") or x["personal_number"] or "")
+        t = c.doc_type((f.get("type_id") or "").strip() or x["type_id"] or "")
+        look: dict = {"employee": None, "error": None}
+        if not t or t.id == "unknown":
+            look["error"] = "ჯერ აირჩიე, რა დოკუმენტია."
+        elif len(pn) != 11:
+            look["error"] = "პირადი ნომერი 11 ციფრისგან უნდა შედგებოდეს."
+        else:
+            look = _manual_lookup_pn(c, pn)
+        if look["employee"] is None:
+            return RedirectResponse("/review?" + urlencode({"err": look["error"]}), status_code=303)
+        return page("ატვირთვა", _upload_check_body(c, x, t, pn, look["employee"]), "/review", side_info(status_data()))
 
     # --- დოკუმენტები ----------------------------------------------------------------
     @app.get("/documents", response_class=HTMLResponse)
@@ -688,7 +758,9 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.post("/doc/{doc_id}/delete")
     async def doc_delete(doc_id: str, request: Request):
         """„წაშლა“: ჯერ აუტვირთავი სკანი ყველა სიიდან ქრება (removal.py). ჩამრთველის გარეშე არაფერი იშლება."""
-        if (await form(request)).get("confirm") != "1":
+        f = await form(request)
+        back = _safe_back(f.get("back"), f"/doc/{quote(doc_id)}")
+        if f.get("confirm") != "1":
             q = {"err": "წასაშლელად ჯერ მონიშნე „დიახ, წაიშალოს“."}
         else:
             r = repo()
@@ -697,18 +769,21 @@ def create_app(config_path: str | None = None) -> FastAPI:
             finally:
                 r.close()
             q = {"err": DELETE_ERR_KA.get(why, why)} if why else {"msg": "სკანი წაიშალა: სიებში აღარ ჩანს და MHR-ზე არ აიტვირთება."}
-        return RedirectResponse(f"/doc/{quote(doc_id)}?{urlencode(q)}", status_code=303)
+            if not why and back == "/review":
+                q["undo"] = doc_id
+        return RedirectResponse(f"{back}?{urlencode(q)}", status_code=303)
 
     @app.post("/doc/{doc_id}/restore")
-    def doc_restore(doc_id: str):
+    async def doc_restore(doc_id: str, request: Request):
         """შეცდომით წაშლილის დაბრუნება წინა მდგომარეობაში."""
+        back = _safe_back((await form(request)).get("back"), f"/doc/{quote(doc_id)}")
         r = repo()
         try:
             why = removal.restore(r, cfg(), doc_id, "operator")
         finally:
             r.close()
         q = {"err": DELETE_ERR_KA.get(why, why)} if why else {"msg": "სკანი დაბრუნდა იქ, სადაც წაშლამდე იყო."}
-        return RedirectResponse(f"/doc/{quote(doc_id)}?{urlencode(q)}", status_code=303)
+        return RedirectResponse(f"{back}?{urlencode(q)}", status_code=303)
 
     @app.get("/mhr", response_class=HTMLResponse)
     def mhr_list(tab: str = "ready", msg: str = ""):
@@ -894,8 +969,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
         from .. import mhr_queue
         from ..textnorm import digits_only
         f = await form(request)
-        back = f.get("back") or f"/doc/{doc_id}"
-        back = back if back.startswith("/") else f"/doc/{doc_id}"
+        back = _safe_back(f.get("back"), f"/doc/{doc_id}")
         c = cfg()
         r = repo()
         try:
@@ -903,15 +977,18 @@ def create_app(config_path: str | None = None) -> FastAPI:
             if doc is None:
                 raise HTTPException(404)
             meta = json.loads(doc["metadata"] or "{}")
-            pn = digits_only(str(doc["personal_number"] or ((meta.get("fields") or {}).get("personal_number") or {}).get("value") or ""))
+            pn = digits_only(f.get("pn") or str(doc["personal_number"] or ((meta.get("fields") or {}).get("personal_number") or {}).get("value") or ""))
             emp, msg, err = None, "", ""
-            if len(pn) != 11:
+            type_id = (f.get("type_id") or "").strip() or None
+            if type_id and c.doc_type(type_id) is None:
+                err = _MANUAL_ERR["type_unknown"]
+            elif len(pn) != 11:
                 err = "დოკუმენტიდან პირადი ნომერი არ იკითხება — გამოიყენე გვერდი „ხელით ატვირთვა“ და ჩაწერე ხელით."
             else:
                 look = _manual_lookup_pn(c, pn)
                 emp, err = look["employee"], look["error"]
             if emp is not None:
-                code = mhr_queue.approve_manual(r, doc_id, emp, pn, type_id=(f.get("type_id") or "").strip() or None)
+                code = mhr_queue.approve_manual(r, doc_id, emp, pn, type_id=type_id)
                 if code:
                     err = _MANUAL_ERR.get(code, code)
                 else:
@@ -1027,7 +1104,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             img = img.crop((img.width * x0 // 1000, img.height * y0 // 1000, img.width * x1 // 1000, img.height * y1 // 1000))
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
-        return Response(buf.getvalue(), media_type="image/png")
+        return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})   # გვერდი არ იცვლება
 
     @app.get("/file/{kind}/{doc_id}")
     def file(kind: str, doc_id: str):
@@ -1346,17 +1423,168 @@ def _doc_row(c: Config, x) -> str:
             f'{status_chip(x["status"])}</a>')
 
 
-def _review_card(c: Config, x) -> str:
-    tname, name = _doc_title(c, x)
+# --- „გადასამოწმებელი“: პრობლემა და გამოსწორების გზები (review.py ირჩევს პრობლემას) --------------------------------------
+# პრობლემა: (სათაური, რა გააკეთოს, მოკლე სახელი ზედა სიისთვის)
+FIX_GROUPS = {
+    "working": ("ახლა მუშავდება", "ჩარევა არ სჭირდება, სია თავად განახლდება.", "მუშავდება"),
+    "duplicate": ("ასეთი დოკუმენტი უკვე გვაქვს", "შეადარე ორი სურათი. თუ ერთი და იგივეა, ახალი სკანი წაშალე.", "უკვე გვაქვს"),
+    "mixed": ("ერთ ფაილში რამდენიმე დოკუმენტია", "თითოეული დოკუმენტი თავისი თანამშრომლის ბარათზე ცალკე უნდა აიტვირთოს.", "რამდენიმე ერთად"),
+    "type": ("პროგრამა ვერ მიხვდა, რა დოკუმენტია", "ტექსტი იკითხება. აირჩიე, რა დოკუმენტია, და ატვირთე.", "უცნობი ტიპი"),
+    "unread": ("ტექსტი ცუდად იკითხება", "ხელნაწერია ან სკანი გაურკვეველია. ნახე სურათი და მონაცემები შენ მიუთითე.", "ცუდად იკითხება"),
+    "not_in_mhr": ("MHR-ში ასეთი ფაილი ვერ მოიძებნა", "სკანი ამ თანამშრომლის არცერთ ფაილს არ ჰგავს. თუ საჭიროა, ატვირთე ხელით.", "MHR-ში არ არის"),
+    "company": ("სხვა კომპანიის ქაღალდს ჰგავს", "თუ თანამშრომლის დოკუმენტი არ არის, წაშალე.", "სხვა კომპანია"),
+    "boundary": ("შეიძლება გვერდი აკლდეს", "გახსენი და ნახე, მთლიანია თუ არა დოკუმენტი.", "აკლია გვერდი?"),
+    "gone": ("სკანის ფაილი აღარ არსებობს", "ქაღალდი თავიდან დაასკანერე, ეს ჩანაწერი კი წაშალე.", "ფაილი დაიკარგა"),
+    "other": ("შენი გადაწყვეტილებაა საჭირო", "გახსენი დოკუმენტი და აირჩიე, რა ვუყოთ.", "სხვა"),
+}
+REDO_OK_KA = {"split": "ფაილი იყოფა. ნაწილები რამდენიმე წუთში გამოჩნდება და თითოეული ცალკე შემოწმდება.",
+              "reread": "სკანი თავიდან იკითხება. შედეგი რამდენიმე წუთში გამოჩნდება."}
+REDO_ERR_KA = {"already_active": "ეს სკანი უკვე მუშავდება, ცოტა მოიცადე.",
+               "part_uploaded": "ამ სკანის ნაწილი უკვე აიტვირთა MHR-ზე, ამიტომ თავიდან აღარ დამუშავდება.",
+               "state_changed": "სტატუსი ამასობაში შეიცვალა. ნახე განახლებული სია."}
+
+
+def _safe_back(back: str | None, default: str) -> str:
+    """დასაბრუნებელი გვერდი მხოლოდ ამ პროგრამისაა (არა `//evil.example`)."""
+    return back if back and back.startswith("/") and not back.startswith(("//", "/\\")) else default
+
+
+def _day(iso: str | None) -> str:
+    try:
+        return datetime.fromisoformat(iso or "").astimezone().strftime("%d.%m.%Y")
+    except ValueError:
+        return ""
+
+
+def _thumb(x, caption: str) -> str:
+    return (f'<a class="thumb" href="/file/output/{e(x["id"])}" target="_blank" title="მთლიანად გახსნა"><span class="pgfig">'
+            f'<img src="/page/{e(x["id"])}/{int(x["page_start"])}.png?dpi=60" alt="" loading="lazy"></span>{e(caption)}</a>')
+
+
+def _fix_why(c: Config, x, p: review.Problem) -> str:
+    """ერთი წინადადება: კონკრეტულად ამ დოკუმენტს რა სჭირს."""
+    pages = x["page_end"] - x["page_start"] + 1
     reasons = json.loads(x["review_reasons"] or "[]")
-    chips = "".join(chip(REASONS.get(k, (k, ""))[0], "warn") for k in reasons)
-    tip = REASONS.get(reasons[0], ("", ""))[1] if reasons else ""
-    return (f'<div class="card rcard"><div class="head"><div style="min-width:0;flex:1">'
-            f'<div style="font-weight:620">{e(tname)}{" · " + e(name) if name else ""}</div>'
-            f'<div class="muted" style="font-size:13px">{e(Path(x["first_path"]).name)} · გვ. {x["page_start"] + 1}–{x["page_end"] + 1} · {ago(x["created_at"])}</div></div>'
-            f'<div class="btns"><a class="btn sm primary" href="/doc/{e(x["id"])}">{icon("file", 16)}გადახედვა</a>'
-            f'<a class="btn sm" href="/file/source/{e(x["id"])}#page={x["page_start"] + 1}" target="_blank">{icon("open", 16)}წყარო</a></div></div>'
-            f'<div class="chips">{chips}</div>{f"<div class=muted style=font-size:13.5px>{e(tip)}</div>" if tip else ""}</div>')
+    if p.kind == "duplicate":
+        if p.twin["mhr_status"] == "uploaded":
+            return f'ძალიან ჰგავს დოკუმენტს, რომელიც MHR-ზე უკვე ატვირთულია ({_day(p.twin["mhr_uploaded_at"] or p.twin["updated_at"])}).'
+        return f'ძალიან ჰგავს სკანს, რომელიც უკვე შემოსულია ({_day(p.twin["created_at"])}).'
+    if p.kind == "mixed":
+        return (f"ფაილში {pages} გვერდია და რამდენიმე თანამშრომლის დოკუმენტი ერთად დევს." if "multiple_employees" in reasons
+                else f"ფაილში {pages} გვერდია და ერთზე მეტი დოკუმენტი ჩანს.")
+    if p.kind == "type":
+        if x["type_id"] and x["type_id"] != "unknown":
+            return f"ჰგავს ტიპს „{_doc_title(c, x)[0]}“, მაგრამ პროგრამა დარწმუნებული არ არის."
+        if p.suggested_type:
+            return f"სავარაუდოდ ეს არის „{c.doc_type(p.suggested_type).name_ka}“. დაადასტურე ან სხვა აირჩიე."
+        return "ტექსტი წაიკითხა, მაგრამ არცერთ ცნობილ ტიპს არ ჰგავს."
+    if p.kind == "unread":
+        return "სკანიდან ვერც ერთი სიტყვა ვერ წაიკითხა." if p.nothing_read else "სიტყვების ნაწილი ვერ წაიკითხა, ამიტომ ამოკითხულს ვერ ვენდობით."
+    if p.kind == "company":
+        return "დოკუმენტში ორი კომპანიაა ნახსენები." if "company_conflict" in reasons else "დოკუმენტში ჩვენი კომპანია არ წერია."
+    if p.kind == "boundary":
+        return f"სკანში {pages} გვერდია. გაურკვეველია, სრულია თუ არა."
+    return {"working": "პროგრამა ამ სკანს ახლა კითხულობს.", "not_in_mhr": "ამ თანამშრომელს MHR-ში ასეთი ფაილი არ აქვს.",
+            "gone": "ფაილი წაიშალა ან საერთო საქაღალდიდან გაქრა."}.get(p.kind, "პროგრამამ თავად ვერ გადაწყვიტა.")
+
+
+def _fix_upload(c: Config, x, p: review.Problem, title: str) -> str:
+    """ტიპი და პირადი ნომერი იქვე; ატვირთვამდე კიდევ ერთი გვერდია, სადაც თანამშრომლის სახელი ჩანს."""
+    if not c.section("mhr")["enabled"]:
+        return ""
+    known = x["type_id"] if x["type_id"] != "unknown" else None
+    ask_type = not known or p.kind in ("type", "unread")
+    pn = x["personal_number"] or ""
+    ask_pn = not pn or p.kind == "unread"
+    chosen = known or p.suggested_type
+    sel = ('<label class="f">რა დოკუმენტია<select name="type_id" required><option value="">აირჩიე</option>' + "".join(
+        f'<option value="{e(t.id)}"{" selected" if t.id == chosen else ""}>{e(t.name_ka)}</option>'
+        for t in c.active_types if t.id != "unknown") + "</select></label>") if ask_type else ""
+    num = (f'<label class="f">თანამშრომლის პირადი ნომერი<input type="text" name="pn" value="{e(pn)}" required inputmode="numeric" '
+           'maxlength="14" autocomplete="off" placeholder="11 ციფრი"></label>') if ask_pn else ""
+    return (f'<form class="fixform" method="post" action="/doc/{e(x["id"])}/upload-check"><div class="say"><b>{e(title)}</b>'
+            f'ჯერ გაჩვენებთ, ვის ბარათზე აიტვირთება.</div>{sel}{num}<button class="btn primary">{icon("upload", 16)}გაგრძელება</button></form>')
+
+
+def _fix_redo(x, how: str, title: str, text: str, button: str, primary: bool) -> str:
+    return (f'<form class="fixform" method="post" action="/doc/{e(x["id"])}/redo/{how}"><input type="hidden" name="back" value="/review">'
+            f'<div class="say"><b>{e(title)}</b>{e(text)}</div><button class="btn{" primary" if primary else ""}">'
+            f'{icon("layers" if how == "split" else "refresh", 16)}{e(button)}</button></form>')
+
+
+def _fix_delete(x, title: str, text: str) -> str:
+    if not _can_delete(x, {"status": x["mhr_status"]} if x["mhr_status"] else None):
+        return ""
+    return (f'<form class="fixform" method="post" action="/doc/{e(x["id"])}/delete"><input type="hidden" name="back" value="/review">'
+            f'<div class="say"><b>{e(title)}</b>{e(text)}</div><label class="switch confirm"><input type="checkbox" name="confirm" value="1" required>'
+            f'<span>დიახ, წაიშალოს</span></label><button class="btn">{icon("trash", 16)}წაშლა</button></form>')
+
+
+def _fix_card(c: Config, x, p: review.Problem) -> str:
+    tname, name = _doc_title(c, x)
+    who = " · ".join(v for v in (name or "სახელი არ იკითხება", "" if x["type_id"] in (None, "unknown") else tname) if v)
+    pages = x["page_end"] - x["page_start"] + 1
+    meta = " · ".join(v for v in (f'პ/ნ {x["personal_number"]}' if x["personal_number"] else "", Path(x["first_path"]).name,
+                                  f"{pages} გვერდი", ago(x["created_at"])) if v)
+    undo = "შეცდომით წაშლილს დააბრუნებ."
+    rescan = _fix_delete(x, "წაშალე და თავიდან დაასკანერე", f"თუ სურათიც გაურკვეველია ან გვერდი აკლია. {undo}")
+    drop = _fix_delete(x, "არ მჭირდება, წაშალე", f"სიებიდან გაქრება და MHR-ზე არ აიტვირთება. {undo}")
+    reread = _fix_redo(x, "reread", "თავიდან წაკითხვა", "პროგრამა იმავე სკანს კიდევ ერთხელ წაიკითხავს.", "თავიდან წაკითხვა",
+                       p.nothing_read) if p.can_reread else ""
+    ways: list[str] = []
+    if p.kind == "duplicate":
+        ways = [_fix_delete(x, "ერთი და იგივეა: ახალი სკანი წაშალე", f"უკვე არსებულს არაფერი მოუვა. {undo}"),
+                _fix_upload(c, x, p, "სხვა დოკუმენტია: ატვირთე ესეც")]
+    elif p.kind == "mixed":
+        cut = _fix_redo(x, "split", "დაყავი ცალ-ცალკე", "პროგრამა ფაილს დოკუმენტებად დაყოფს და თითოეულს ცალკე შეამოწმებს.",
+                        "დაყოფა", True) if p.can_split else ""
+        ways = [cut, _fix_upload(c, x, p, "სინამდვილეში ერთი დოკუმენტია: ატვირთე მთლიანად"),
+                _fix_delete(x, "წაშალე და თითოეული ცალკე დაასკანერე", undo)]
+        if not cut:
+            ways.reverse()
+    elif p.kind == "unread":
+        ways = [_fix_upload(c, x, p, "ნახე სურათი და შენ მიუთითე"), reread, rescan]
+        if p.nothing_read and reread:
+            ways = [reread, ways[0], rescan]
+    elif p.kind == "company":
+        ways = [drop, _fix_upload(c, x, p, "ჩვენი თანამშრომლისაა: ატვირთე")]
+    elif p.kind == "gone":
+        ways = [_fix_delete(x, "ჩანაწერის წაშლა", "ქაღალდი თავიდან დაასკანერე.")]
+    elif p.kind == "boundary":
+        ways = [_fix_upload(c, x, p, "დოკუმენტი სრულია: ატვირთე"), rescan]
+    elif p.kind != "working":
+        ways = [_fix_upload(c, x, p, "აირჩიე ტიპი და ატვირთე" if p.kind == "type" or x["type_id"] in (None, "unknown") else "დოკუმენტი სწორია: ატვირთე"), drop]
+    ways = [w for w in ways if w]
+    ways[1:] = [w.replace('class="btn primary"', 'class="btn"') for w in ways[1:]]   # მთავარი ღილაკი ბარათზე ერთია
+    links = f'<a href="/doc/{e(x["id"])}">დოკუმენტის დეტალები</a>'
+    if x["mhr_status"] == "failed":
+        links += f' · <a href="/mhr/{e(x["id"])}">რა არ დაემთხვა MHR-ს</a>'
+    more = (f'<details class="fix"><summary>სხვა გზები</summary><div class="ways">{"".join(ways[1:])}<div class="m">{links}</div></div></details>'
+            if len(ways) > 1 else f'<div class="m" style="margin-top:12px">{links}</div>')
+    thumbs = "" if p.kind == "gone" else _thumb(x, "ახალი სკანი" if p.kind == "duplicate" else "გახსენი მთლიანად")
+    if p.kind == "duplicate":
+        thumbs += _thumb(p.twin, "უკვე ატვირთული" if p.twin["mhr_status"] == "uploaded" else "უკვე არსებული")
+    return (f'<article class="card fixcard" id="d-{e(x["id"])}"><div class="thumbs">{thumbs}</div><div style="min-width:0">'
+            f'<div class="who">{e(who)}</div><div class="m">{e(meta)}</div><div class="why">{e(_fix_why(c, x, p))}</div>'
+            f'{ways[0] if ways else ""}{more}</div></article>')
+
+
+def _upload_check_body(c: Config, x, t, pn: str, emp) -> str:
+    from ..validation import employee_name_matches
+    first, last = _doc_names(x)
+    warn = ""
+    if (first or last) and not employee_name_matches(first, last, emp, float(c.section("mhr").get("name_similarity", 0.85))):
+        warn = (f'<div class="banner tone-warn">{icon("alert", 18)}<div><b>სახელი არ ემთხვევა.</b> დოკუმენტში იკითხება: '
+                f'{e(" ".join(v for v in (first, last) if v))}. ატვირთვამდე სურათზე გადაამოწმე.</div></div>')
+    facts = "".join(f"<div><dt>{k}</dt><dd>{e(v)}</dd></div>" for k, v in (
+        ("თანამშრომელი", _mhr_emp_name(emp)), ("პირადი ნომერი", pn), ("თანამდებობა", emp.position or "—"), ("დოკუმენტი", t.name_ka)))
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{e(v)}">' for k, v in (("pn", pn), ("type_id", t.id), ("back", "/review")))
+    return (f'<p style="margin:0 0 10px"><a href="/review">← უკან</a></p><h1>ამ თანამშრომლის ბარათზე აიტვირთოს?</h1>'
+            f'<p class="sub">შეადარე სურათს. ატვირთული ფაილი აქედან აღარ წაიშლება.</p>{warn}'
+            f'<div class="card fixcard"><div class="thumbs">{_thumb(x, "გახსენი მთლიანად")}</div><div style="min-width:0">'
+            f'<dl class="facts" style="padding:0;margin:0 0 18px">{facts}</dl><div class="btns">'
+            f'<form class="inline" method="post" action="/doc/{e(x["id"])}/manual-upload">{hidden}<button class="btn primary">'
+            f'{icon("cloud", 16)}დიახ, ატვირთვა MHR-ზე</button></form><a class="btn" href="/review">არა, უკან</a></div></div></div>')
 
 
 MHR_KA = {"pending": ("შემოწმებას ელოდება", "mute"), "unavailable": ("MHR მიუწვდომელია", "warn"),
@@ -1929,8 +2157,9 @@ def _delete_opt(doc_id: str, title: str, text: str = DELETE_TEXT_KA) -> str:
             f'<button class="btn">{icon("trash", 16)}წაშლა</button></form>')
 
 
-def _restore_form(doc_id: str) -> str:
-    return (f'<form class="inline" method="post" action="/doc/{e(doc_id)}/restore"><button class="btn sm">'
+def _restore_form(doc_id: str, back: str = "") -> str:
+    hidden = f'<input type="hidden" name="back" value="{e(back)}">' if back else ""
+    return (f'<form class="inline" method="post" action="/doc/{e(doc_id)}/restore">{hidden}<button class="btn sm">'
             f'{icon("undo", 16)}დაბრუნება</button></form>')
 
 

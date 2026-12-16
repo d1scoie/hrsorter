@@ -127,7 +127,8 @@ def approve_manual(repo, document_id: str, employee: MhrEmployee, personal_numbe
                    who: str = "operator (manual)", type_id: str | None = None) -> str | None:
     """ხელით ატვირთვა: ოპერატორმა თანამშრომელი პირადი ნომრითა და სახელ-გვარით დაადასტურა — ავტომატური შედარება
     გამოიტოვება, ჩანაწერი პირდაპირ approved ხდება (ატვირთვა — `upload_now` ან worker). ტიპი უცნობ დოკუმენტს
-    ოპერატორი არჩევს (`type_id`) — MHR-ის კატეგორია ტიპიდან დგება. აბრუნებს შეცდომის კოდს ან None."""
+    ოპერატორი არჩევს (`type_id`) — MHR-ის კატეგორია ტიპიდან დგება; არასწორად ამოცნობილსაც ის ასწორებს.
+    აბრუნებს შეცდომის კოდს ან None."""
     doc = repo.get_document(document_id)
     if doc is None or not doc["active"]:
         return "document_not_found"
@@ -137,6 +138,10 @@ def approve_manual(repo, document_id: str, employee: MhrEmployee, personal_numbe
     if cur_type == "unknown":
         if not type_id or type_id == "unknown":
             return "type_unknown"
+    item = repo.mhr_get(document_id)
+    if item is not None and item["status"] in MANUAL_BLOCKED:
+        return f"already_{item['status']}"
+    if type_id and type_id != "unknown" and type_id != cur_type:
         repo.conn.execute("UPDATE documents SET type_id=?, updated_at=? WHERE id=?", (type_id, now_iso(), document_id))
         cur_type = type_id
     repo.mhr_enqueue(document_id, personal_number)
