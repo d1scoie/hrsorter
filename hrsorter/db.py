@@ -192,7 +192,14 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
+# ატვირთვა უკვე დაწყებულია, დასრულდა ან მის შედეგს MHR-ის გვერდი აჩვენებს — „გადასამოწმებელში“ გადასაწყვეტი აღარაფერია
+REVIEW_CLOSED_MHR = ("approved", "uploading", "uploaded", "upload_failed", "needs_check")
+
+
 class Repository:
+    REVIEW_OPEN = ("d.active=1 AND d.status='needs_review' AND NOT EXISTS (SELECT 1 FROM mhr_items x WHERE x.document_id=d.id"
+                   f" AND x.status IN {REVIEW_CLOSED_MHR})")
+
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -390,6 +397,10 @@ class Repository:
 
     def active_documents_for_source(self, source_id: str) -> list[sqlite3.Row]:
         return self.q("SELECT * FROM documents WHERE source_id=? AND active=1", (source_id,))
+
+    def review_count(self) -> int:
+        """რამდენი დოკუმენტი ელოდება ოპერატორის გადაწყვეტილებას (იგივე სია, რაც „გადასამოწმებელში“)."""
+        return self.one(f"SELECT COUNT(*) n FROM documents d WHERE {self.REVIEW_OPEN}")["n"]
 
     def documents_by_fingerprint(self, fp: str) -> list[sqlite3.Row]:
         return self.q("SELECT * FROM documents WHERE content_fingerprint=? AND active=1", (fp,))

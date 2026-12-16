@@ -239,16 +239,22 @@ def cmd_keep_import(args) -> int:
     return 0
 
 
-def reprocess(repo: Repository, cfg: Config, job_id: str) -> str | None:
-    """აშკარა ხელახალი დამუშავება: ახალი job მიმდინარე კონფიგურაციით; წინა შედეგები ჩანაცვლდება."""
+def reprocess(repo: Repository, cfg: Config, job_id: str, *, mode: str | None = None, reuse_pages: bool = False) -> str | None:
+    """აშკარა ხელახალი დამუშავება: ახალი job მიმდინარე კონფიგურაციით; წინა შედეგები ჩანაცვლდება.
+    `mode` — სხვა რეჟიმი, ვიდრე საქაღალდისაა (მაგ. ფაილის დაყოფა); `reuse_pages` — წაკითხული გვერდები თავიდან არ იკითხება."""
     job = repo.get_job(job_id)
     if job is None:
         raise SystemExit(f"job not found: {job_id}")
     profile = cfg.profile(job["profile_id"])
-    mode = profile.mode.resolve(repo.get_source(job["source_id"])["page_count"])
-    return repo.create_job(source_id=job["source_id"], profile_id=profile.id, mode=mode.value,
-                           config_version=cfg.version, config_snapshot=cfg.snapshot(), reprocess_of=job_id,
-                           priority=1)
+    mode = mode or profile.mode.resolve(repo.get_source(job["source_id"])["page_count"]).value
+    with repo.tx() as tx:   # worker სამუშაოს მხოლოდ გადმოტანილ გვერდებთან ერთად ხედავს
+        new = repo.create_job(source_id=job["source_id"], profile_id=profile.id, mode=mode,
+                              config_version=cfg.version, config_snapshot=cfg.snapshot(), reprocess_of=job_id,
+                              priority=1)
+        if new and reuse_pages:
+            tx.execute("INSERT INTO page_texts(job_id, page_index, data) SELECT ?, page_index, data FROM page_texts"
+                       " WHERE job_id=? AND (json_extract(data,'$.ocr_quality') > 0 OR json_extract(data,'$.is_blank'))", (new, job_id))
+    return new
 
 
 def _read_and_clear_clipboard() -> str:

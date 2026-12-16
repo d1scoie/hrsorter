@@ -51,7 +51,7 @@ def read_status(repo: Repository, now: float | None = None) -> Status:
         paused=repo.is_paused(),
         queued=jobs.get("queued", 0) + repo.one("SELECT COUNT(*) n FROM inbox_files WHERE state='pending'")["n"],
         running=jobs.get("running", 0),
-        review=repo.one("SELECT COUNT(*) n FROM documents WHERE active=1 AND status='needs_review'")["n"],
+        review=repo.review_count(),
         errors=jobs.get("failed", 0) + repo.one("SELECT COUNT(*) n FROM inbox_files WHERE state='error'")["n"],
         current=f'{Path(cur["first_path"]).name} {cur["progress_done"]}/{cur["progress_total"]}' if cur else None,
         **_mhr_status(repo),
